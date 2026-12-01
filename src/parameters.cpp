@@ -14,6 +14,8 @@
 #ifndef FORCE_DIMENSION_PARAMETERS_H_
 #define FORCE_DIMENSION_PARAMETERS_H_
 
+#include <cmath>
+
 // Import the node header.
 #include "node.hpp"
 
@@ -29,6 +31,16 @@ force_dimension::Node::set_parameters_callback(
     const std::vector<rclcpp::Parameter> &parameters) {
   rcl_interfaces::msg::SetParametersResult result;
   result.successful = true;
+  for (const auto &parameter : parameters) {
+    if (parameter.get_name() == "constraints.wrist_upright.free_axis_max_torque") {
+      const double cap = parameter.as_double();
+      if (!std::isfinite(cap) || cap < 0.0) {
+        result.successful = false;
+        result.reason = "Free-axis torque cap must be finite and nonnegative.";
+        return result;
+      }
+    }
+  }
   for (const auto &parameter : parameters) {
     if (parameter.get_name() == "effector_mass_kg")
       set_effector_mass(parameter.as_double());
