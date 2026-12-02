@@ -22,6 +22,7 @@
 #include "messages.hpp"
 #include "qos.hpp"
 #include "topics.hpp"
+#include "trailing_yaw_fit.hpp"
 
 // Scope namespace elements.
 using force_dimension::Node;
@@ -88,7 +89,7 @@ void Node::wrist_mode_callback(const WristModeMessage message) {
 // Reads position and velocity directly from the SDK each iteration — no ROS transport.
 // External force commands (last_force_command_) are added on top of constraint forces.
 // Gravity compensation is applied automatically by the SDK on top of all forces.
-void Node::ApplyHapticForce(void) {
+void Node::ApplyHapticForce(HapticTiming* timing, TrailingYawFit& yaw_fit) {
   if (hardware_disabled_) return;
 
   // DRD watchdog: the regulation thread sometimes exits silently after a
@@ -121,6 +122,15 @@ void Node::ApplyHapticForce(void) {
     Log("DRD regulation restarted");
   }
 
+  int64_t section_start = timing ? HapticTiming::NowNs() : 0;
+  const auto finish_section = [&](int64_t HapticTiming::*field) {
+    if (timing) {
+      const auto end = HapticTiming::NowNs();
+      timing->*field = end - section_start;
+      section_start = end;
+    }
+  };
+
   // Read position/orientation and velocities directly from the SDK.
   // When wrist lock is enabled, use the consolidated drd* getters so we pack
   // position + Euler + linear + angular velocity into two USB transactions
@@ -147,6 +157,7 @@ void Node::ApplyHapticForce(void) {
     dhdGetLinearVelocity(&vel[0], &vel[1], &vel[2], device_id_);
   }
 
+  finish_section(&HapticTiming::position_velocity_ns);
   // Compute workspace constraint forces (channel + circle dead-zone).
   double cf[3] = {};
   ComputeConstraintForce(pos, vel, cf);
@@ -180,6 +191,7 @@ void Node::ApplyHapticForce(void) {
   const double fy = cf[1] + cmd.force.y;
   const double fz = cf[2] + cmd.force.z;
 
+  finish_section(&HapticTiming::translation_command_ns);
   // Wrist orientation lock: PD on two of three Cartesian rotation axes.
   // Leaves the free axis (typically Z/yaw) untouched so the Python
   // viscous_damping_wrist node can drive it via cmd.torque.*.
@@ -187,6 +199,8 @@ void Node::ApplyHapticForce(void) {
   // drd getters to save USB transactions — just run the PD here.
   double wrist_tau[3] = {0.0, 0.0, 0.0};   // Cartesian wrist torque (world frame)
   double wrist_joint_tau[3] = {0.0, 0.0, 0.0};  // joint-space wrist torque
+  int64_t velocity_read_end = 0;
+  bool clear_yaw_torque = false;
   if (constraints_.wrist_upright_enabled) {
     // Clean upright lock — same design principles as the ring constraint:
     // force-mode, bilateral spring+damper, damping on the SDK's MEASURED joint
@@ -214,8 +228,30 @@ void Node::ApplyHapticForce(void) {
     }
     double j_now[3] = {0.0, 0.0, 0.0};
     double jvel[DHD_MAX_DOF] = {};
-    dhdGetWristJointAngles(&j_now[0], &j_now[1], &j_now[2], device_id_);
-    dhdGetJointVelocities(jvel, device_id_);  // slots 3,4,5 = wrist roll/pitch/yaw
+    const int free_ax = constraints_.wrist_upright_free_axis;
+    const bool use_yaw_fit = yaw_fit.enabled() && free_ax == 2;
+    const auto angles_start = timing ? HapticTiming::NowNs() : 0;
+    const int angles_status =
+        dhdGetWristJointAngles(&j_now[0], &j_now[1], &j_now[2], device_id_);
+    const auto velocity_start = (timing || use_yaw_fit) ? HapticTiming::NowNs() : 0;
+    const int velocity_status = dhdGetJointVelocities(jvel, device_id_);
+    if (timing) {
+      velocity_read_end = HapticTiming::NowNs();
+      timing->joint_velocity_ns = velocity_read_end - velocity_start;
+      timing->wrist_angles_ns = velocity_start - angles_start;
+      timing->wrist_sampled = true;
+      timing->wrist_angles_status = angles_status;
+      timing->joint_velocity_status = velocity_status;
+      timing->yaw_rad = j_now[2];
+      timing->yaw_read_ns = velocity_start;
+      timing->yaw_velocity_rad_s = jvel[5];
+    }
+    double fitted_yaw_velocity = 0.0;
+    const bool yaw_fit_valid = use_yaw_fit && angles_status == 0 &&
+        yaw_fit.Update(velocity_start, j_now[2], fitted_yaw_velocity);
+    // Explicitly send zero yaw torque during warm-up or when a fresh fit
+    // input is unavailable, even if the other commands are idle.
+    clear_yaw_torque = use_yaw_fit && !yaw_fit_valid;
     if (!constraints_.wrist_upright_homed) {
       for (int i = 0; i < 3; ++i) {
         constraints_.wrist_upright_home[i] = j_now[i];
@@ -232,7 +268,6 @@ void Node::ApplyHapticForce(void) {
     double a_u = constraints_.wrist_upright_vel_filter_alpha;
     if (a_u < 0.0) a_u = 0.0;
     if (a_u > 1.0) a_u = 1.0;
-    const int free_ax = constraints_.wrist_upright_free_axis;
     const double b_free = constraints_.wrist_upright_free_axis_damping;
     for (int i = 0; i < 3; ++i) {
       constraints_.wrist_upright_omega_filt[i] =
@@ -248,7 +283,9 @@ void Node::ApplyHapticForce(void) {
         // noise-fed omega_dot lead injects its own chatter. Keep plain
         // -b*omega; the stable ceiling for b is found empirically via
         // max_damping in the launch files.
-        t = -b_free * constraints_.wrist_upright_omega_filt[i];
+        const double velocity = use_yaw_fit ? fitted_yaw_velocity
+                                            : constraints_.wrist_upright_omega_filt[i];
+        t = -b_free * velocity;
       } else {
         t = -Kp_u * (j_now[i] - constraints_.wrist_upright_home[i])
             - Kv_u * constraints_.wrist_upright_omega_filt[i];
@@ -263,6 +300,13 @@ void Node::ApplyHapticForce(void) {
       if (t >  cap) t =  cap;
       if (t < -cap) t = -cap;
       wrist_joint_tau[i] = t;
+    }
+    if (timing) {
+      timing->yaw_filtered_rad_s = constraints_.wrist_upright_omega_filt[2];
+      timing->yaw_fit_controls = use_yaw_fit;
+      timing->yaw_fit_valid = yaw_fit_valid;
+      timing->yaw_control_rad_s = use_yaw_fit ? fitted_yaw_velocity : timing->yaw_filtered_rad_s;
+      timing->yaw_torque_nm = wrist_joint_tau[2];
     }
   } else if (constraints_.wrist_lock_enabled && got_orientation) {
     // Capture home orientation as a rotation matrix on the first tick.
@@ -453,6 +497,7 @@ void Node::ApplyHapticForce(void) {
     }
   }
 
+  finish_section(&HapticTiming::wrist_ns);
   // Gripper constraint: one-sided wall at the home gap with deadband +
   // smoothstep entry. The hard `if (depth > 0)` test was a deadband-edge
   // limit cycle: encoder dither on the gripper position (~tens of microns)
@@ -487,6 +532,7 @@ void Node::ApplyHapticForce(void) {
     }
   }
 
+  finish_section(&HapticTiming::gripper_ns);
   // Stash a snapshot for the ROS executor's publish callbacks. This is
   // the *only* place SDK getters run during steady state — the publish
   // callbacks read from the snapshot under state_mutex_ and never touch
@@ -522,6 +568,7 @@ void Node::ApplyHapticForce(void) {
       }
     }
   }
+  finish_section(&HapticTiming::slow_feedback_ns);
   // Sample time for this haptic tick (ROS clock). Captured here, in the loop,
   // so the recorded RawSample/DeviceState header.stamp is the SAMPLE time, not
   // the later, jittery executor publish time.
@@ -576,6 +623,7 @@ void Node::ApplyHapticForce(void) {
     device_snapshot_.valid = true;
   }
 
+  finish_section(&HapticTiming::snapshot_ns);
   // Apply forces + Cartesian torques (passthrough from external) + gripper.
   // When any actuator is held by DRD, use the drd* variant so our commands
   // compose additively with DRD's regulation output instead of overwriting it
@@ -623,7 +671,11 @@ void Node::ApplyHapticForce(void) {
     applied_wrist_torque_[2] = wrist_joint_tau[2];
     applied_wrist_torque_valid_ = true;
   }
-  if (idle) return;
+  finish_section(&HapticTiming::output_prep_ns);
+  if (idle && !clear_yaw_torque) return;
+  if (timing && timing->wrist_sampled) {
+    timing->velocity_to_write_ns = section_start - velocity_read_end;
+  }
 
   int result = 0;
   if (joint_space_active) {
@@ -658,6 +710,11 @@ void Node::ApplyHapticForce(void) {
               tx, ty, tz,
               fg,
               device_id_);
+  }
+  finish_section(&HapticTiming::sdk_write_ns);
+  if (timing) {
+    timing->write_called = true;
+    timing->write_status = result;
   }
   if ((result != 0) & (result != DHD_MOTOR_SATURATED)) {
     std::string message = "Cannot set force: ";

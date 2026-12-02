@@ -11,6 +11,7 @@
 
 // Import essential libraries
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -38,6 +39,8 @@
 /** The ForceDimension namespace.
  */
 namespace force_dimension {
+
+class TrailingYawFit;
 
 /** A ROS2 node for interfacing with a Force Dimension haptic robot.
  *
@@ -138,7 +141,41 @@ private:
   double mode_to_offset(const std::string &mode) const;
 
   // Applies workspace constraint forces + external commands to the device at 2 kHz.
-  void ApplyHapticForce(void);
+  struct HapticTiming {
+    int64_t start_ns = 0;
+    int64_t total_ns = 0;
+    int64_t position_velocity_ns = 0;
+    int64_t translation_command_ns = 0;
+    int64_t wrist_ns = 0;
+    int64_t wrist_angles_ns = 0;
+    int64_t joint_velocity_ns = 0;
+    int64_t gripper_ns = 0;
+    int64_t slow_feedback_ns = 0;
+    int64_t snapshot_ns = 0;
+    int64_t output_prep_ns = 0;
+    int64_t sdk_write_ns = 0;
+    int64_t velocity_to_write_ns = 0;
+    bool wrist_sampled = false;
+    bool write_called = false;
+    int wrist_angles_status = 0;
+    int joint_velocity_status = 0;
+    int write_status = 0;
+    double yaw_rad = 0.0;
+    double yaw_velocity_rad_s = 0.0;
+    double yaw_filtered_rad_s = 0.0;
+    double yaw_torque_nm = 0.0;
+    int64_t yaw_read_ns = 0;
+    int64_t shadow_fit_ns = 0;
+    bool yaw_shadow_valid = false;
+    double yaw_shadow_rad_s = 0.0;
+    bool yaw_fit_controls = false;
+    bool yaw_fit_valid = false;
+    double yaw_control_rad_s = 0.0;
+
+    static int64_t NowNs();
+  };
+  void ApplyHapticForce(HapticTiming* timing, TrailingYawFit& yaw_fit);
+  void SaveHapticProfile();
 
   // Computes channel + circle dead-zone constraint forces from SDK position/velocity.
   void ComputeConstraintForce(const double pos[3], const double vel[3],
@@ -235,6 +272,11 @@ private:
   rclcpp::TimerBase::SharedPtr timer_;
   std::thread haptic_thread_;              // SDK-paced haptic loop (tight busy-loop)
   std::atomic<bool> haptic_running_{false};
+  std::string haptic_profile_path_;
+  std::vector<HapticTiming> haptic_profile_;
+  std::size_t haptic_profile_count_ = 0;
+  int shadow_fit_window_ms_ = 0;
+  int active_yaw_fit_window_ms_ = 0;
   rclcpp::Publisher<PositionMessage>::SharedPtr position_publisher_;
   rclcpp::Publisher<ButtonMessage>::SharedPtr button_publisher_;
   rclcpp::Publisher<GripperGapMessage>::SharedPtr gripper_gap_publisher_;

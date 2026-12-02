@@ -26,19 +26,80 @@
 // Import package headers.
 #include "qos.hpp"
 #include "topics.hpp"
+#include "trailing_yaw_fit.hpp"
+#include "rcl_interfaces/msg/parameter_descriptor.hpp"
 #include "std_srvs/srv/trigger.hpp"
 
 // Real-time scheduling for the haptic thread.
 #include <pthread.h>
 #include <sched.h>
 #include <cerrno>
+#include <charconv>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <stdexcept>
 
 // Select namespace.
 // using namespace force_dimension;
 using force_dimension::Node;
+
+int64_t Node::HapticTiming::NowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void Node::SaveHapticProfile() {
+  if (!haptic_profile_count_) return;
+  std::error_code error;
+  if (std::filesystem::exists(haptic_profile_path_, error) || error) {
+    RCLCPP_ERROR(get_logger(), "Cannot write haptic profile to %s",
+                 haptic_profile_path_.c_str());
+    return;
+  }
+  std::ofstream csv(haptic_profile_path_);
+  csv << "start_ns,total_ns,position_velocity_ns,translation_command_ns,"
+         "wrist_ns,wrist_angles_ns,joint_velocity_ns,gripper_ns,slow_feedback_ns,"
+         "snapshot_ns,output_prep_ns,sdk_write_ns,velocity_to_write_ns,"
+         "wrist_sampled,write_called,"
+         "wrist_angles_status,joint_velocity_status,write_status,"
+         "yaw_rad,yaw_velocity_rad_s,yaw_filtered_rad_s,yaw_torque_nm,"
+         "yaw_read_ns,shadow_fit_window_ms,shadow_fit_ns,yaw_shadow_rad_s,"
+         "yaw_fit_controls,yaw_fit_valid,yaw_control_rad_s,active_yaw_fit_window_ms\n"
+      << std::setprecision(17);
+  for (std::size_t i = 0; i < haptic_profile_count_; ++i) {
+    const auto& row = haptic_profile_[i];
+    csv << row.start_ns << ',' << row.total_ns << ','
+        << row.position_velocity_ns << ',' << row.translation_command_ns << ','
+        << row.wrist_ns << ',' << row.wrist_angles_ns << ','
+        << row.joint_velocity_ns << ',' << row.gripper_ns << ','
+        << row.slow_feedback_ns << ',' << row.snapshot_ns << ','
+        << row.output_prep_ns << ',' << row.sdk_write_ns << ','
+        << row.velocity_to_write_ns << ','
+        << row.wrist_sampled << ',' << row.write_called << ','
+        << row.wrist_angles_status << ',' << row.joint_velocity_status << ','
+        << row.write_status << ',' << row.yaw_rad << ','
+        << row.yaw_velocity_rad_s << ',' << row.yaw_filtered_rad_s << ','
+        << row.yaw_torque_nm << ',' << row.yaw_read_ns << ','
+        << shadow_fit_window_ms_ << ',' << row.shadow_fit_ns << ',';
+    if (row.yaw_shadow_valid) csv << row.yaw_shadow_rad_s;
+    csv << ',' << row.yaw_fit_controls << ',' << row.yaw_fit_valid << ',';
+    if (row.wrist_sampled) csv << row.yaw_control_rad_s;
+    csv << ',' << active_yaw_fit_window_ms_ << '\n';
+  }
+  csv.close();
+  if (csv) {
+    RCLCPP_INFO(get_logger(), "Saved %zu haptic ticks to %s",
+                haptic_profile_count_, haptic_profile_path_.c_str());
+  } else {
+    RCLCPP_ERROR(get_logger(), "Failed to write haptic profile to %s",
+                 haptic_profile_path_.c_str());
+  }
+}
 
 // Constructor.
 Node::Node(bool configure = true, bool activate = true)
@@ -207,6 +268,15 @@ void Node::on_configure(void) {
   declare_parameter<double>("constraints.wrist_upright.max_torque", 0.25);
   declare_parameter<double>("constraints.wrist_upright.vel_filter_alpha", 1.0);
   declare_parameter<int>("constraints.wrist_upright.free_axis", -1);
+  rcl_interfaces::msg::ParameterDescriptor yaw_velocity_source;
+  yaw_velocity_source.description = "Free yaw velocity source: sdk or trailing_fit";
+  yaw_velocity_source.read_only = true;
+  declare_parameter<std::string>(
+      "constraints.wrist_upright.yaw_velocity_source", "sdk", yaw_velocity_source);
+  rcl_interfaces::msg::ParameterDescriptor yaw_fit_window;
+  yaw_fit_window.description = "Window in milliseconds for active trailing yaw fit (10 or 12)";
+  yaw_fit_window.read_only = true;
+  declare_parameter<int>("constraints.wrist_upright.yaw_fit_window_ms", 12, yaw_fit_window);
   declare_parameter<double>("constraints.wrist_upright.free_axis_damping", 0.0);
   // Free-axis torque cap, decoupled from max_torque (which bounds only the
   // locked joints) so a small stability cap on the lock does not neuter the
@@ -356,6 +426,34 @@ void Node::on_activate(void) {
   // decide whether to drdStop() after centering. It must be read before that
   // point, not later with the other haptic-loop params.
   force_mode_ = get_parameter("haptic_loop.force_mode").as_bool();
+  const double yaw_torque_cap =
+      get_parameter("constraints.wrist_upright.free_axis_max_torque").as_double();
+  if (!std::isfinite(yaw_torque_cap) || yaw_torque_cap < 0.0) {
+    fail_startup("Free-axis torque cap must be finite and nonnegative.");
+  }
+  const auto yaw_velocity_source =
+      get_parameter("constraints.wrist_upright.yaw_velocity_source").as_string();
+  const bool use_trailing_yaw_fit = yaw_velocity_source == "trailing_fit";
+  if (!use_trailing_yaw_fit && yaw_velocity_source != "sdk") {
+    fail_startup("Yaw velocity source must be sdk or trailing_fit.");
+  }
+  active_yaw_fit_window_ms_ = 0;
+  if (use_trailing_yaw_fit) {
+    if (!force_mode_ || !get_parameter("constraints.wrist_upright.enabled").as_bool() ||
+        get_parameter("constraints.wrist_upright.free_axis").as_int() != 2) {
+      fail_startup("The trailing yaw fit requires force mode with the upright wrist lock and free yaw.");
+    }
+    const auto window = get_parameter("constraints.wrist_upright.yaw_fit_window_ms").as_int();
+    if (window != 10 && window != 12) {
+      fail_startup("Active trailing yaw fit window must be 10 or 12 ms.");
+    }
+    active_yaw_fit_window_ms_ = static_cast<int>(window);
+    RCLCPP_INFO(get_logger(), "Yaw damping velocity source: %d ms trailing fit",
+                active_yaw_fit_window_ms_);
+  } else {
+    Log("Yaw damping velocity source: SDK");
+  }
+  RCLCPP_INFO(get_logger(), "Free-axis torque cap: %.3f N*m", yaw_torque_cap);
 
   // Open device, autocenter, and enable expert mode for joint torque control.
   // Follows the hold.cpp + autocenter.cpp SDK example pattern.
@@ -739,8 +837,7 @@ void Node::on_activate(void) {
   constraints_.wrist_upright_vel_filter_alpha = get_parameter("constraints.wrist_upright.vel_filter_alpha").as_double();
   constraints_.wrist_upright_free_axis = get_parameter("constraints.wrist_upright.free_axis").as_int();
   constraints_.wrist_upright_free_axis_damping = get_parameter("constraints.wrist_upright.free_axis_damping").as_double();
-  constraints_.wrist_upright_free_axis_max_torque =
-      get_parameter("constraints.wrist_upright.free_axis_max_torque").as_double();
+  constraints_.wrist_upright_free_axis_max_torque = yaw_torque_cap;
   constraints_.velocity_angular_window_ms =
       static_cast<int>(get_parameter("velocity_estimator.angular_window_ms").as_int());
   constraints_.velocity_angular_window_applied = -1;  // force (re)apply on first tick
@@ -836,10 +933,51 @@ void Node::on_activate(void) {
   // tick (~4 kHz), so the thread runs at the hardware rate without an
   // external timer. This matches the SDK example pattern and avoids the
   // jitter caused by a ROS wall timer firing asynchronously with the SDK.
+  const char* profile_path = std::getenv("FORCE_DIMENSION_PROFILE_CSV");
+  haptic_profile_count_ = 0;
+  haptic_profile_.clear();
+  shadow_fit_window_ms_ = 0;
+  if (profile_path && *profile_path && !hardware_disabled_) {
+    haptic_profile_path_ = profile_path;
+    haptic_profile_.resize(250000);
+    RCLCPP_INFO(get_logger(), "Profiling the first %zu haptic ticks to %s on shutdown",
+                haptic_profile_.size(), haptic_profile_path_.c_str());
+    const char* window = std::getenv("FORCE_DIMENSION_SHADOW_FIT_MS");
+    if (window) {
+      const char* end = window + std::strlen(window);
+      int milliseconds = 0;
+      const auto parsed = std::from_chars(window, end, milliseconds);
+      if (parsed.ec == std::errc{} && parsed.ptr == end &&
+          milliseconds >= 2 && milliseconds <= 100) {
+        shadow_fit_window_ms_ = milliseconds;
+        RCLCPP_INFO(get_logger(), "Profiling a %d ms trailing yaw velocity fit",
+                    shadow_fit_window_ms_);
+      } else {
+        RCLCPP_WARN(get_logger(),
+                    "FORCE_DIMENSION_SHADOW_FIT_MS must be an integer from 2 to 100");
+      }
+    }
+  }
   haptic_running_ = true;
-  haptic_thread_ = std::thread([this]() {
+  haptic_thread_ = std::thread([this,
+                               yaw_fit = force_dimension::TrailingYawFit(active_yaw_fit_window_ms_),
+                               shadow_fit = force_dimension::TrailingYawFit(shadow_fit_window_ms_)]() mutable {
     while (haptic_running_) {
-      this->ApplyHapticForce();
+      if (haptic_profile_count_ < haptic_profile_.size()) {
+        auto& timing = haptic_profile_[haptic_profile_count_++];
+        timing.start_ns = HapticTiming::NowNs();
+        ApplyHapticForce(&timing, yaw_fit);
+        const auto control_end = HapticTiming::NowNs();
+        timing.total_ns = control_end - timing.start_ns;
+        if (shadow_fit.enabled() && timing.wrist_sampled && timing.wrist_angles_status == 0) {
+          // Run after the SDK write and keep this estimate within the trace.
+          timing.yaw_shadow_valid = shadow_fit.Update(
+              timing.yaw_read_ns, timing.yaw_rad, timing.yaw_shadow_rad_s);
+          timing.shadow_fit_ns = HapticTiming::NowNs() - control_end;
+        }
+      } else {
+        ApplyHapticForce(nullptr, yaw_fit);
+      }
     }
   });
 
@@ -925,10 +1063,12 @@ void Node::on_deactivate(void) {
     if (drdClose(closing_device_id) < 0) {
       RCLCPP_ERROR(get_logger(), "Unable to close the device connection: %s",
                    dhdErrorGetLastStr());
+      SaveHapticProfile();
       return;
     }
   }
   Log("Force Dimension interface closed.");
+  SaveHapticProfile();
 }
 
 /**
