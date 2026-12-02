@@ -108,6 +108,15 @@ install(PROGRAMS scripts/run_example scripts/echo_synced DESTINATION lib/${PROJE
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   ament_lint_auto_find_test_dependencies()
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_lever_damping test/test_lever_damping.cpp)
+  ament_add_gtest(test_lever_circle_fit test/test_lever_circle_fit.cpp)
+  foreach(test_target test_lever_damping test_lever_circle_fit)
+    if(TARGET ${test_target})
+      target_include_directories(${test_target} PRIVATE src)
+      target_compile_features(${test_target} PRIVATE cxx_std_14)
+    endif()
+  endforeach()
 endif()
 
 # *****************************************************************************
